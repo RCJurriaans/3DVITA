@@ -119,7 +119,7 @@ namespace ncmec {
 				if (segments_[i].center.x >= width_)
 					segments_[i].center.x = width_ -1;
 				if (segments_[i].center.y >= height_)
-					segments_[i].center.x = height_ -1;
+					segments_[i].center.y = height_ -1;
 			}
 
 			return true;
@@ -219,28 +219,23 @@ namespace ncmec {
 		float Xr = 0.950456;
 		float Yr = 1.0;
 		float Zr = 1.088754;
+		// The sRGB curve only has 256 possible inputs, so look it up instead of
+		// calling pow three times per pixel.
+		static float gamma_lut[256];
+		static bool gamma_lut_ready = false;
+		if (!gamma_lut_ready) {
+			for (int i = 0; i < 256; ++i) {
+				float c = static_cast<float>(i) / 255.0;
+				gamma_lut[i] = (c <= 0.04045) ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+			}
+			gamma_lut_ready = true;
+		}
 		for (int row = 0; row < height_; ++row) {
 			for (int col = 0; col < width_; ++col) {
-				// Access pixel values.
-				float B, G, R;
-				B = static_cast<float>(data[row * step + col * 3 + 0]) / 255.0;
-				G = static_cast<float>(data[row * step + col * 3 + 1]) / 255.0;
-				R = static_cast<float>(data[row * step + col * 3 + 2]) / 255.0;
-
 				// Step 1: RGB to XYZ conversion.
-				float r, g, b;
-				if (R <= 0.04045)
-					r = R / 12.92;
-				else
-					r = pow((R + 0.055) / 1.055, 2.4);
-				if (G <= 0.04045)
-					g = G / 12.92;
-				else
-					g = pow((G + 0.055) / 1.055, 2.4);
-				if (B <= 0.04045)
-					b = B / 12.92;
-				else
-					b = pow((B + 0.055) / 1.055, 2.4);
+				float b = gamma_lut[data[row * step + col * 3 + 0]];
+				float g = gamma_lut[data[row * step + col * 3 + 1]];
+				float r = gamma_lut[data[row * step + col * 3 + 2]];
 				float X = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
 				float Y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
 				float Z = r * 0.0193339 + g * 0.1191920 + b * 0.9503041;
@@ -402,6 +397,11 @@ namespace ncmec {
 			for (int iter = 0; iter < 5; ++iter) {
 				// According to the paper,the convergence error drops sharply in a
 				// few iterations. They propose to run 10 iterations for experiemnts.
+				//
+				// The centers moved since the last iteration, so the distances
+				// have to start over. Without this a pixel could only ever move
+				// to a center closer than its very first one.
+				min_distances.assign(kTotalPixelNum, FLT_MAX);
 				for (int n = 0; n < kSeedsNum; ++n) {
 					// Do clustering for each of the clusters (seeds).
 					y_start = std::max(0, k_centers_y_[n] - kWindowOffset);
@@ -468,41 +468,6 @@ namespace ncmec {
 	}
 
 	// ============================================================================
-	// Find next connected components(pixel) which belongs to the same cluster.
-	// This is called recursively to get the size of connected area cluster.
-	// ============================================================================
-	void SuperPixel::FindNext(const int* temp_segmentation_map,
-		const int& row_index,
-		const int& col_index,
-		const int& segment_index,
-		int* x_pos,
-		int* y_pos,
-		int* count) {
-			const int kDx4[4] = {-1, 0, 1, 0};
-			const int kDy4[4] = {0, -1, 0, 1};
-			int old_index = temp_segmentation_map[row_index * width_ + col_index];
-			for (int i = 0; i < 4; ++i) {
-				int col_new = col_index + kDx4[i];
-				int row_new = row_index + kDy4[i];
-				// Find a connected pixel belong to the same segment
-				// in temp_segmentation_map.
-				if ((row_new < height_ && row_new >= 0) &&
-					(col_new < width_ && col_new >= 0)) {
-						int new_pos = row_new * width_ + col_new;
-						if (segmentation_map_[new_pos] < 0 &&
-							temp_segmentation_map[new_pos] == old_index) {
-								x_pos[*count] = col_new;
-								y_pos[*count] = row_new;
-								*count = *count + 1;
-								segmentation_map_[new_pos] = segment_index;
-								FindNext(temp_segmentation_map, row_new, col_new, segment_index,
-									x_pos, y_pos, count);
-						}
-				}
-			}
-	}
-
-	// ============================================================================
 	// Post-processing. Enforce connectivity.
 	// After clustering iterations, a few stray labels may remian.
 	// That is, a few pixels in the vicinity of a large segment having the same
@@ -548,11 +513,27 @@ namespace ncmec {
 						x_pos[0] = col;
 						y_pos[0] = row;
 						// Store number of pixels in current segment.
+						// x_pos/y_pos double as the queue. This used to be a
+						// recursive call per pixel, which can run out of stack on
+						// a large connected area.
 						int num_of_pixels = 1;
-						int* count;
-						count = &num_of_pixels;
-						FindNext(temp_segmentation_map, row, col,
-							segment_index, x_pos, y_pos, count);
+						const int old_index = temp_segmentation_map[i];
+						for (int c = 0; c < num_of_pixels; ++c) {
+							for (int n = 0; n < 4; n++) {
+								int x = x_pos[c] + kDx4[n];
+								int y = y_pos[c] + kDy4[n];
+								if ((x >= 0 && x < width_) && (y >= 0 && y < height_)) {
+									int pos = y * width_ + x;
+									if (segmentation_map_[pos] < 0 &&
+										temp_segmentation_map[pos] == old_index) {
+											x_pos[num_of_pixels] = x;
+											y_pos[num_of_pixels] = y;
+											segmentation_map_[pos] = segment_index;
+											num_of_pixels++;
+									}
+								}
+							}
+						}
 						// Step 3: check if current segment is too small.
 						// The limit is defined as half of the expected super pixel size.
 						// If the current segment is too small, replace it with adjacent
