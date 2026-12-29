@@ -25,6 +25,9 @@
 
 namespace audio{
 
+	// Red, yellow, green, blue, pink
+	const int NUM_NOTES = 5;
+
 	struct audioParams{
 #ifdef FREQHISTO
 		cv::Mat freqMat;
@@ -54,13 +57,16 @@ namespace audio{
 		audioEngine();
 		~audioEngine();
 
-		void createSound(audioParams params, float loc[3]); 
+		void createSound(const audioParams& params, float loc[3]); 
 		void playSounds();
 		std::vector<audioObject> sounds;
 	private:
 		// OpenAL variables
 		ALCdevice* device;
 		ALCcontext* context;
+
+		// One second of samples, reused for every sound
+		std::vector<short> scratch;
 
 
 
