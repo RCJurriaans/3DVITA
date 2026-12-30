@@ -22,7 +22,6 @@ Grabber::Grabber(){
 	// Control all the booleans
 	newImages = false;
 	converting = false;
-	playing = false;
 
 	// Control Program
 	control.running = true;
@@ -81,6 +80,10 @@ void Grabber::run ()
 	const int* seg_map;
 	seg_map = NULL;
 
+	// Turns what a super pixel looks like into what its voice sounds like
+	audio::Mapper mapper;
+	std::vector<audio::VoiceParams> voiceParams;
+
 	int drawing = 1;
 	// Thread runs forever until stop
 	while (control.running)
@@ -119,7 +122,9 @@ void Grabber::run ()
 				clusters = 32;
 			// The labels are stored in an 8 bit image further down
 			clusters = std::min(clusters, 200);
-			sp->SegmentNumber(clusters, m);
+			// Tracked: a super pixel keeps its number from frame to frame, so
+			// its voice keeps following the same patch of the scene
+			sp->SegmentTracked(clusters, std::max(1, m));
 			segs = sp->segments();
 			num_segs = sp->num_segments();
 
@@ -134,24 +139,18 @@ void Grabber::run ()
 			frameBGR.release();
 			frameBGR = cv::Mat(480,640,CV_8UC3, cv::Scalar(0,0,0,0));
 
-			int notes[12] = {30,32,33,35,37,39,40,42,44,45,47,49};
-
-			std::vector<std::vector<int> > slices;
-			slices.resize(20);
-
-			int num_seg = sp->num_segments();
-			const int used_segs = std::min(clusters, num_seg);
+			const int num_seg = sp->num_segments();
 
 			// One pass over the frame collects everything that is needed per
 			// super pixel: the hue histogram, the mean HSV, the mean texturedness
-			// and the mean depth. This used to be three masked passes over the
-			// full frame for every super pixel.
-			cv::Mat histograms = cv::Mat::zeros(num_seg, audio::NUM_NOTES, CV_32F);
+			// and the mean depth.
+			std::vector<audio::PatchFeatures> patches(num_seg);
 			std::vector<double> sumH(num_seg, 0.0);
 			std::vector<double> sumS(num_seg, 0.0);
 			std::vector<double> sumV(num_seg, 0.0);
+			std::vector<double> sumChroma(num_seg, 0.0);
 			std::vector<double> sumTex(num_seg, 0.0);
-			std::vector<double> sumDepth(num_seg, 0.0);
+			std::vector<double> sumInvDepth(num_seg, 0.0);
 			std::vector<int> pixelCount(num_seg, 0);
 			std::vector<int> depthCount(num_seg, 0);
 
@@ -165,67 +164,71 @@ void Grabber::run ()
 					if(segNo >= num_seg)
 						continue;
 
+					// How much colour there is in this pixel, 0..1. A grey pixel
+					// still has a hue, but it means nothing, so the hue votes
+					// are weighted with this.
+					const float chroma = (hsvRow[col][1]*hsvRow[col][2])/65025.f;
+
 					pixelCount[segNo]++;
 					sumH[segNo] += hsvRow[col][0];
 					sumS[segNo] += hsvRow[col][1];
 					sumV[segNo] += hsvRow[col][2];
+					sumChroma[segNo] += chroma;
 					sumTex[segNo] += texRow[col];
 
-					// Depth is in metres, 0 means the Kinect has no measurement
+					// Depth is in metres, 0 means the Kinect has no measurement.
+					// Averaged as 1/d, so the near part of a patch counts most.
 					const float d = depthRow[col];
 					if(d==d && d>=0.3f){
-						sumDepth[segNo] += d;
+						sumInvDepth[segNo] += 1.0/d;
 						depthCount[segNo]++;
 					}
 
-					// OpenCV stores 8 bit hue as degrees/2 (0..179). This used to
-					// be scaled as if it ran to 255, which squeezed all hues into
-					// 0..253 degrees: blue landed between green and blue, and
-					// nothing ever reached pink.
+					// OpenCV stores 8 bit hue as degrees/2 (0..179)
 					const float x = hsvRow[col][0] * 2.f;
-					float* hist = histograms.ptr<float>(segNo);
+					float* hist = patches[segNo].hist;
 					if(x<11 || x>355){
 						// RED G4
-						hist[0]++;
+						hist[0] += chroma;
 					}else if(x<51){
 						float alpha = 1-((x-11)/(50.f-11.f));
-						hist[0] += alpha;
-						hist[1] += (1-alpha);
+						hist[0] += chroma*alpha;
+						hist[1] += chroma*(1-alpha);
 					}else if(x<61){
 						// Yellow Bb4
-						hist[1]++;
+						hist[1] += chroma;
 					}else if(x<81){
 						float alpha = 1-((x-61)/(80.f-61.f));
-						hist[1] += alpha;
-						hist[2] += (1-alpha);
+						hist[1] += chroma*alpha;
+						hist[2] += chroma*(1-alpha);
 					}else if(x<141){
 						// Green C5
-						hist[2]++;
+						hist[2] += chroma;
 					}else if(x<221){
 						float alpha = 1-((x-141)/(220.f-141.f));
-						hist[2] += alpha;
-						hist[3] += (1-alpha);
+						hist[2] += chroma*alpha;
+						hist[3] += chroma*(1-alpha);
 					}else if(x<241){
 						// Blue D#5
-						hist[3]++;
+						hist[3] += chroma;
 					}else if(x<331){
 						float alpha = 1-((x-241)/(330.f-241.f));
-						hist[3] += alpha;
-						hist[4] += (1-alpha);
+						hist[3] += chroma*alpha;
+						hist[4] += chroma*(1-alpha);
 					}else if(x<346){
 						// Pink F5
-						hist[4]++;
+						hist[4] += chroma;
 					}else{
 						float alpha = 1-((x-346)/(355.f-346.f));
-						hist[4] += alpha;
-						hist[0] += (1-alpha);
+						hist[4] += chroma*alpha;
+						hist[0] += chroma*(1-alpha);
 					}
 				}
 			}
 
 			// Paint every super pixel in its mean colour, for the display
 			std::vector<cv::Vec3b> meanHSV(num_seg, cv::Vec3b(0,0,0));
-			for(int i=0; i<used_segs; i++){
+			for(int i=0; i<num_seg; i++){
 				if(pixelCount[i]>0){
 					meanHSV[i] = cv::Vec3b(
 						cv::saturate_cast<uchar>(sumH[i]/pixelCount[i]),
@@ -237,89 +240,52 @@ void Grabber::run ()
 				cv::Vec3b* outRow = frameBGR.ptr<cv::Vec3b>(row);
 				const uchar* segRow = frameS.ptr<uchar>(row);
 				for(int col=0; col<640; col++){
-					if(segRow[col] < used_segs)
+					if(segRow[col] < num_seg)
 						outRow[col] = meanHSV[segRow[col]];
 				}
 			}
 
-			for(int i=0; i<used_segs; i++){
+			// The sounds are no longer made here. Every super pixel has a voice
+			// that keeps playing, and each frame only tells it what its patch
+			// looks like now.
+			for(int i=0; i<num_seg; i++){
+				audio::PatchFeatures& patch = patches[i];
+				patch.count = pixelCount[i];
 				if(pixelCount[i]==0)
 					continue;
-				const float saturation = (float)(sumS[i]/pixelCount[i]);
-				const float value      = (float)(sumV[i]/pixelCount[i]);
-				const float texture    = (float)(sumTex[i]/pixelCount[i]);
-
-				// Create Sound
-				float depth = depthCount[i]>0 ? (float)(sumDepth[i]/depthCount[i]) : 0.f;
-				if(!control.depth)
-					depth = 2.f+ (sqrt( (pow(segs[i].center.x-320.f, 2) + pow(segs[i].center.y-240.f,2)))/100.f);
-				if(depth<0.3 || depth!=depth)
-					continue;
-				depth = std::min(std::max(depth, 0.5f), 8.0f);
-
-				// Position relative to the listener, who looks down -z with +x to
-				// the right and +y up. The pixel position has to be taken from the
-				// centre of the image. Without that the middle of the image ended
-				// up about 31 degrees to the right, and with +depth on z every
-				// sound was behind the listener.
-				float location[3] = {
-					 (segs[i].center.x-320.f)*depth*constant_c,
-					-(segs[i].center.y-240.f)*depth*constant_c,
-					-depth};
-
-				audio::audioParams params;
-				// Three classes: dark, medium, light. This used to be (int)(v*2),
-				// which only gave "light" for a value of exactly 255.
-				const int lightness = std::min(2, (int)((value/255.f)*3));
-				float brightness = 1.0f;
-				if(lightness==0)
-					brightness = 0.5f;
-				else if(lightness==2)
-					brightness = 2.0f;
-				params.brightness = brightness;
-				histograms.row(i).copyTo(params.freqMat);
-				params.dampThres = saturation/255;
-				params.texture = texture/50.f;
-				params.attack	= 0.05;
-				params.decay	= 0.4;
-				params.release	= 0.45;
-				params.sustain	= 0.9;
-
-				slices[std::min(19, (int)(depth*2))].push_back(AE.sounds.size());
-				AE.createSound(params, location);
+				patch.x = (float)segs[i].center.x;
+				patch.y = (float)segs[i].center.y;
+				patch.L = sp->center_l(i);
+				patch.A = sp->center_a(i);
+				patch.B = sp->center_b(i);
+				patch.chroma     = (float)(sumChroma[i]/pixelCount[i]);
+				patch.saturation = (float)(sumS[i]/pixelCount[i])/255.f;
+				patch.texture    = (float)(sumTex[i]/pixelCount[i]);
+				// Without depth every patch sits at the same distance and
+				// nothing pulses
+				if(control.depth && depthCount[i]>0)
+					patch.depth = (float)(depthCount[i]/sumInvDepth[i]);
 			}
-			if(control.verbose)
-				printf("playing sounds\n");
 
+			audio::MapOptions mapOptions;
+			mapOptions.width = 640;
+			mapOptions.height = 480;
+			mapOptions.invFocal = constant_c;
+			mapper.map(patches, mapOptions, voiceParams);
+			AE.setVoices(voiceParams);
+
+			// Show it: the mean colours, and a dot per voice that grows with
+			// its loudness
 			cv::cvtColor(frameBGR, frameBGR, CV_HSV2BGR);
-
-			// While playing sounds, wait
-			while(playing && control.running){
-				Sleep(10);
+			for(int i=0; i<num_seg; i++){
+				if(pixelCount[i]==0)
+					continue;
+				const int radius = 2 + (int)(10.f*std::min(1.f, voiceParams[i].gain*2.f));
+				cv::circle(frameBGR, cv::Point(segs[i].center.x, segs[i].center.y), radius, cv::Scalar( 0, 0, 255 ), -1 , 8);
 			}
-			//boost::progress_timer timer2;
-			// Copy image, slices, sounds, segments into player
 			tmpFrame = frameBGR.clone();
-
-			std::vector<std::vector<int> > tmpSlices;
-			tmpSlices.resize(slices.size());
-			for(int i = 0; i<slices.size(); i++)
-				for(int j = 0; j<slices[i].size(); j++)
-					tmpSlices[i].push_back(slices[i][j]);
-
-			std::vector<cv::Point> tmpCenters;
-			for(int i=0; i<segs.size(); i++)
-				tmpCenters.push_back(cv::Point(segs[i].center.x, segs[i].center.y));
-
-			// Hand the sounds over to the player. They used to be copied
-			// sample by sample into a second set of sources and buffers.
-			std::vector<audio::audioObject> tmpSounds;
-			tmpSounds.swap(AE.sounds);
-
 			updateImage = true;
-			boost::thread(&Grabber::playSounds, this, tmpSlices, tmpSounds, tmpCenters, sp->num_segments());
 
-			slices.clear();
 			converting=false;
 			newImages=false;		
 			cv::waitKey(1);
@@ -353,42 +319,6 @@ void Grabber::updateFrame(){
 		cv::waitKey(110);
 	}
 
-}
-
-void Grabber::playSounds(std::vector<std::vector<int> > tmpSlices, std::vector<audio::audioObject> tmpSounds, std::vector<cv::Point> tmpCenters, int numSeg){
-	playing = true;
-	printf("Playing %i sounds over %i slices for %f ms\n", tmpSounds.size(), tmpSlices.size(), (float)(1000/(float)(tmpSlices.size())));
-	for(int j=0; j<tmpSlices.size(); j++){
-		for(int k =0; k<tmpSlices[j].size(); k++){
-			int i = tmpSlices[j][k];
-			cv::circle(tmpFrame, tmpCenters[i], (int)ceil(12.f-(std::min(10.f, tmpSounds[i].location[2]))), cv::Scalar( 0, 0, 255 ), -1 , 8);
-			alSourcePlay( tmpSounds[i].source );
-			if(control.music){
-				if(control.drawImage)
-					updateImage = true;
-				cv::waitKey(250);
-			}
-		}
-		//if(control.drawImage)
-
-		updateImage=true;
-		// 20 slices, near to far, in half a second
-		cv::waitKey(25);
-		tmpSlices[j].clear();
-	}
-	// Let the last sounds ring out (they are 0.45 s long) before deleting them
-	cv::waitKey(450);
-
-	tmpSlices.clear();
-	for(int i = 0; i<tmpSounds.size(); i++){
-		alDeleteSources( 1, &tmpSounds[i].source );
-		alDeleteBuffers( 1, &tmpSounds[i].buffer );
-		delete [] tmpSounds[i].data;
-	}
-	//tmpFrame.release();
-	tmpSounds.clear();
-	tmpCenters.clear();
-	playing = false;
 }
 
 void Grabber::rgbd_cb_ ( const boost::shared_ptr<openni_wrapper::Image> &image_in, 

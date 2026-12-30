@@ -44,6 +44,7 @@ X. Do not read point 7 if you are not me
 #include "segmentation.h"
 
 #include "audioEngine.h"
+#include "mapping.h"
 
 /* Sound */
 //#include "audiogenerator.h"
@@ -80,7 +81,6 @@ private:
 	
 
 
-	void playSounds(std::vector<std::vector<int> > tmpSlices, std::vector<audio::audioObject> tmpSounds, std::vector<cv::Point> tmpCenters, int numSeg);
 
 	char* keys;
 	char* oldkeys;
@@ -174,7 +174,6 @@ private:
 	
 	bool newImages;
 	bool converting;
-	bool playing;
 
 protected:
 	void retrieveImages();

@@ -189,12 +189,8 @@ namespace ncmec {
 			b_values_ = NULL;
 			gradients_ = NULL;
 
-			k_centers_l_.clear();
-			k_centers_a_.clear();
-			k_centers_b_.clear();
-			k_centers_x_.clear();
-			k_centers_y_.clear();
-
+			// The cluster centers are kept. SegmentTracked() starts from them,
+			// SegmentSize() clears them itself.
 		}
 
 		// Image segmentation functions.
@@ -213,6 +209,19 @@ namespace ncmec {
 		// B: by defining the expected size of super pixel.
 		// The expected super pixel  will be (expected_seg_size x expected_seg_size).
 		bool SegmentSize(const int& expected_seg_size, const float& weight_m);
+		// C: for video. The same as A, but it starts from the cluster centers of
+		// the previous frame and does a single iteration. A segment keeps its
+		// index from frame to frame, so something that follows one segment (a
+		// sound) keeps following the same patch of the scene. The first call,
+		// or a call with another number of segments, starts from a fresh grid.
+		// There is no connectivity step here: that step renumbers the segments.
+		// The number of segments is the number of cluster centers, and a
+		// segment can be empty (pixel_num is 0).
+		bool SegmentTracked(const int& expected_seg_num, const float& weight_m);
+		// Mean CIELAB colour of a segment after SegmentTracked().
+		float center_l(int index) const { return k_centers_l_[index]; }
+		float center_a(int index) const { return k_centers_a_[index]; }
+		float center_b(int index) const { return k_centers_b_[index]; }
 		// Testing function.
 		// Draw the contours of segmented areas.
 		//
@@ -282,6 +291,10 @@ namespace ncmec {
 		std::vector<int> k_centers_x_;
 		// The y positions of current centers.
 		std::vector<int> k_centers_y_;
+		// Where the centers started on the grid. SegmentTracked() puts a center
+		// back there when it lost all its pixels or wandered off.
+		std::vector<int> seed_x_;
+		std::vector<int> seed_y_;
 
 		//
 		// Useful functions for segmentation.
@@ -314,7 +327,8 @@ namespace ncmec {
 		//                        enforce the connectivity of segmentation results.
 		void ClusteringIteration(const int& expected_seg_size,
 			const float& weight_m,
-			int* temp_segmentation_map);
+			int* temp_segmentation_map,
+			int iterations);
 		//
 		// Post-processing. Enforce connectivity.
 		// At the end of PerformSuperPixel(...), a few stray labels may remian,

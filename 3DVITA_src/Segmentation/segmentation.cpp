@@ -73,11 +73,16 @@ namespace ncmec {
 			BGR2LAB();
 
 			// Step 2: Set initial seeds.
+			k_centers_l_.clear();
+			k_centers_a_.clear();
+			k_centers_b_.clear();
+			k_centers_x_.clear();
+			k_centers_y_.clear();
 			DetectGradients();
 			GetInitialCenters(expected_seg_size);
 
 			// Step 3: Iteration for pixel clustering.
-			ClusteringIteration(expected_seg_size, weight_m, temp_segmentation_map);
+			ClusteringIteration(expected_seg_size, weight_m, temp_segmentation_map, 5);
 
 			// Step 4: Post-processing to enforce connectivity.
 			EnforceConnectivity(temp_segmentation_map, expected_seg_size);
@@ -120,6 +125,122 @@ namespace ncmec {
 					segments_[i].center.x = width_ -1;
 				if (segments_[i].center.y >= height_)
 					segments_[i].center.y = height_ -1;
+			}
+
+			return true;
+	}
+
+	// ============================================================================
+	// C: segmentation of a video frame. Starts from the cluster centers of the
+	// previous frame, so a segment keeps its index and one iteration is enough.
+	// ============================================================================
+	bool SuperPixel::SegmentTracked(const int& expected_seg_num,
+		const float& weight_m) {
+			if ((!image_) ||
+				(image_->nChannels != 3) ||
+				(IPL_DEPTH_8U != image_->depth)) {
+					return false;
+			}
+			int const kTotalPixelNum = width_ * height_;
+			int expected_seg_size = cvRound(
+				sqrt(static_cast<double>(kTotalPixelNum) / expected_seg_num));
+			if (expected_seg_size > 100 || expected_seg_size < 1) {
+				return false;
+			}
+
+			int* temp_segmentation_map = new int[kTotalPixelNum];
+			delete [] segmentation_map_;
+			segmentation_map_ = new int[kTotalPixelNum];
+			delete [] l_values_;
+			delete [] a_values_;
+			delete [] b_values_;
+			delete [] gradients_;
+			l_values_ = new float[kTotalPixelNum];
+			a_values_ = new float[kTotalPixelNum];
+			b_values_ = new float[kTotalPixelNum];
+			gradients_ = new float[kTotalPixelNum];
+			for (int i = 0; i < kTotalPixelNum; ++i) {
+				temp_segmentation_map[i] = -1;
+				gradients_[i] = 0.0;
+			}
+
+			BGR2LAB();
+
+			// The grid this segment size gives. If the centers we still have
+			// are not from that grid, start over.
+			const int kGridSize = cvFloor(static_cast<double>(width_) / expected_seg_size) *
+				cvFloor(static_cast<double>(height_) / expected_seg_size);
+			const bool fresh = (static_cast<int>(k_centers_l_.size()) != kGridSize) ||
+				(seed_x_.size() != k_centers_l_.size());
+			if (fresh) {
+				k_centers_l_.clear();
+				k_centers_a_.clear();
+				k_centers_b_.clear();
+				k_centers_x_.clear();
+				k_centers_y_.clear();
+				DetectGradients();
+				GetInitialCenters(expected_seg_size);
+				seed_x_ = k_centers_x_;
+				seed_y_ = k_centers_y_;
+			}
+			const int kSeedsNum = k_centers_l_.size();
+
+			// A scene barely changes between two frames, so the centers of the
+			// previous frame are almost right already.
+			ClusteringIteration(expected_seg_size, weight_m, temp_segmentation_map,
+				fresh ? 5 : 1);
+
+			// The cluster index is the segment index. A pixel that was outside
+			// the window of every center takes the label of the pixel before it.
+			for (int i = 0; i < kTotalPixelNum; ++i) {
+				int label = temp_segmentation_map[i];
+				if (label < 0)
+					label = (i > 0) ? segmentation_map_[i - 1] : 0;
+				segmentation_map_[i] = label;
+			}
+			delete [] temp_segmentation_map;
+			temp_segmentation_map = NULL;
+
+			num_segments_ = kSeedsNum;
+			Segment empty;
+			empty.center.x = 0;
+			empty.center.y = 0;
+			empty.pixel_num = 0;
+			segments_.assign(kSeedsNum, empty);
+			for (int row = 0; row < height_; ++row) {
+				for (int col = 0; col < width_; ++col) {
+					int index = segmentation_map_[row * width_ + col];
+					segments_[index].center.x += col;
+					segments_[index].center.y += row;
+					segments_[index].pixel_num += 1;
+				}
+			}
+			const int kMaxDrift = 4 * expected_seg_size * expected_seg_size;
+			for (int i = 0; i < kSeedsNum; ++i) {
+				bool reseed = (segments_[i].pixel_num == 0);
+				if (!reseed) {
+					segments_[i].center.x = std::min(width_ - 1, cvRound(
+						static_cast<float>(segments_[i].center.x) / segments_[i].pixel_num));
+					segments_[i].center.y = std::min(height_ - 1, cvRound(
+						static_cast<float>(segments_[i].center.y) / segments_[i].pixel_num));
+					int dx = k_centers_x_[i] - seed_x_[i];
+					int dy = k_centers_y_[i] - seed_y_[i];
+					reseed = (dx * dx + dy * dy > kMaxDrift);
+				} else {
+					segments_[i].center.x = seed_x_[i];
+					segments_[i].center.y = seed_y_[i];
+				}
+				// A center without pixels, or one that followed something more
+				// than two segments away from its place, goes back to the grid.
+				// Otherwise the centers end up in a heap after a while.
+				if (reseed) {
+					int pos = seed_y_[i] * width_ + seed_x_[i];
+					k_centers_x_[i] = seed_x_[i];
+					k_centers_y_[i] = seed_y_[i];
+					k_centers_l_[i] = l_values_[pos];
+					k_centers_a_[i] = a_values_[pos];
+					k_centers_b_[i] = b_values_[pos];
+				}
 			}
 
 			return true;
@@ -356,7 +477,8 @@ namespace ncmec {
 	// ============================================================================
 	void SuperPixel::ClusteringIteration(const int& expected_seg_size,
 		const float& weight_m,
-		int* temp_segmentation_map) {
+		int* temp_segmentation_map,
+		int iterations) {
 			int const kTotalPixelNum = width_ * height_;
 			const int kSeedsNum = k_centers_l_.size();
 			const int kWindowOffset = expected_seg_size * 2;
@@ -394,7 +516,7 @@ namespace ncmec {
 			float distance_color;
 			float distance_space;
 			float distance;
-			for (int iter = 0; iter < 5; ++iter) {
+			for (int iter = 0; iter < iterations; ++iter) {
 				// According to the paper,the convergence error drops sharply in a
 				// few iterations. They propose to run 10 iterations for experiemnts.
 				//
@@ -441,12 +563,16 @@ namespace ncmec {
 				for (int row = 0; row < height_; ++row) {
 					for (int col = 0; col < width_; ++col) {
 						int pos = row * width_ + col;
-						sum_l[temp_segmentation_map[pos]] += l_values_[pos];
-						sum_a[temp_segmentation_map[pos]] += a_values_[pos];
-						sum_b[temp_segmentation_map[pos]] += b_values_[pos];
-						sum_y[temp_segmentation_map[pos]] += row;
-						sum_x[temp_segmentation_map[pos]] += col;
-						cluster_size[temp_segmentation_map[pos]] += 1;
+						// A pixel outside the window of every center has no label
+						int label = temp_segmentation_map[pos];
+						if (label < 0)
+							continue;
+						sum_l[label] += l_values_[pos];
+						sum_a[label] += a_values_[pos];
+						sum_b[label] += b_values_[pos];
+						sum_y[label] += row;
+						sum_x[label] += col;
+						cluster_size[label] += 1;
 					}
 				}
 				for (int k = 0; k < kSeedsNum; ++k) {
